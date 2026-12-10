@@ -1,7 +1,10 @@
 import { intersects, type Interval, type Policy } from "../rights/catalogue.js";
 import { order } from "../rights/check.js";
 import type { Registry } from "../rights/register.js";
-import { LicenceDesk, type HolderResult, type HoldEvidence } from "./licences.js";
+import type { Succession } from "../rights/succession.js";
+import {
+  LicenceDesk, type GrantedPeriod, type HandoverEvidence, type HolderResult, type HoldEvidence,
+} from "./licences.js";
 import { requestOrder, resolveSlot, type Booking, type Option, type Programme, type Request } from "./requests.js";
 
 interface Occupancy extends Interval {
@@ -17,6 +20,9 @@ export interface Attempt {
   code: string;
   holds?: HoldEvidence[];
   holders?: HolderResult[];
+  periods?: GrantedPeriod[];
+  handover?: HandoverEvidence | null;
+  handoverProblems?: Succession[];
   conflicts?: Occupancy[];
 }
 
@@ -57,10 +63,18 @@ function inspect(policy: Policy, occupied: Occupied, desk: LicenceDesk, request:
   if (!result.ok) return { ...base, code: result.code };
   const slot = result.slot;
   const conflicts = occupied.conflicts(slot.room.id, slot);
-  const { holds, holders } = desk.inspect(request, slot);
-  const code = conflicts.length ? "room_busy" : holds.length ? "held" :
-    holders.some(row => row.reason !== "covered") ? "rights_missing" : "available";
-  return { ...base, end: slot.end, code, conflicts, holds, holders };
+  const checked = desk.inspect(request, slot);
+  const code = conflicts.length ? "room_busy" : checked.holds.length ? "held" :
+    !checked.periods.every(row => row.available) ? "rights_missing" : "available";
+  return { ...base, end: slot.end, code, conflicts, holds: checked.holds, holders: checked.holders,
+    periods: checked.periods, ...(checked.handover ? { handover: checked.handover } : {}),
+    ...(checked.unsettled.length ? { handoverProblems: checked.unsettled } : {}) };
+}
+
+/** Every licence a screening consumes: each period, each responsible holder. */
+export function committedHolders(attempt: Attempt): HolderResult[] {
+  const rows = (attempt.periods ?? []).flatMap(period => period.holders);
+  return rows.length ? rows : attempt.holders ?? [];
 }
 
 export function allocate(policy: Policy, programme: Programme, registry: Registry, cutoff: number) {
@@ -80,7 +94,7 @@ export function allocate(policy: Policy, programme: Programme, registry: Registr
       decision.attempts.push(attempt);
       if (attempt.code !== "available") continue;
       if (!attempt.holders || attempt.end === undefined) throw new Error("incomplete approved option");
-      desk.commit(attempt.holders);
+      desk.commit(committedHolders(attempt));
       occupied.add(attempt.room, { id: request.id, kind: "allocated", begin: attempt.begin, end: attempt.end });
       decision.outcome = "allocated";
       decision.selected = option.id;

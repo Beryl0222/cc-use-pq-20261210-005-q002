@@ -17,6 +17,10 @@ function disambig(before: Decision, after: Decision) {
   return "evidence";
 }
 
+function handoverChanges(before: string, after: string) {
+  return before === after ? [] : [{ before, after }];
+}
+
 export async function compare(beforePath: string, afterPath: string) {
   const [before, after] = await Promise.all([readSeal(beforePath), readSeal(afterPath)]);
   if (before.report.festival !== after.report.festival) throw new Error("reports belong to different festivals");
@@ -45,12 +49,32 @@ export async function compare(beforePath: string, afterPath: string) {
     const newCount = newUsed.get(reference) ?? 0;
     if (oldCount !== newCount) licenceUsage.push({ reference, before: oldCount, after: newCount });
   }
+
+  // Responsibility changes are compared on their usable state, so a
+  // confirmation that has not yet been paired shows up as a handover change
+  // long before it may authorise anything.
+  const key = (row: { film: string; edition: string | null; district: string; from: string; to: string }) =>
+    [row.film, row.edition ?? "*", row.district, row.from, row.to].join("/");
+  const oldHandovers = new Map(before.report.successions.map(row => [key(row), {
+    status: row.status, effective: row.effective }]));
+  const newHandovers = new Map(after.report.successions.map(row => [key(row), {
+    status: row.status, effective: row.effective }]));
+  const successionKeys = new Set([...oldHandovers.keys(), ...newHandovers.keys()]);
+  const successions = [];
+  for (const id of [...successionKeys].sort(order)) {
+    const a = oldHandovers.get(id) ?? null;
+    const b = newHandovers.get(id) ?? null;
+    const changes = handoverChanges(fingerprint(a), fingerprint(b));
+    if (changes.length) successions.push({ handover: id, before: a, after: b });
+  }
+
   return {
     from: { checksum: before.checksum, cutoff: before.report.cutoff },
     to: { checksum: after.checksum, cutoff: after.report.cutoff },
     policyChanged: before.report.inputs.policy !== after.report.inputs.policy,
     programmeChanged: before.report.inputs.programme !== after.report.inputs.programme,
     screenings,
+    successions,
     licenceUsage,
     intake: intakeChanges(before.report, after.report),
   };

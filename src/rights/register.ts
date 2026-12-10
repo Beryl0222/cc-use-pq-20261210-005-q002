@@ -1,7 +1,8 @@
 import type { Delivery, Origin, Source } from "../exchange/delivery.js";
 import { distinct,order } from "./check.js";
 import { findEdition,type Policy } from "./catalogue.js";
-import { filing,reference,scope,type Filing,type Grant,type Hold } from "./filings.js";
+import { filing,reference,scope,type Filing,type Grant,type HandoverFiling,type Hold } from "./filings.js";
+import { reviewSuccessions,type Succession } from "./succession.js";
 
 interface Reported {
   file:string; partner:string|null; delivery:string|null; received:number|null;
@@ -12,7 +13,21 @@ interface Reported {
 
 function receive(policy:Policy,files:Source[],cutoff:number) {
   distinct(files.map(row=>row.label),"source label");
-  const known=new Set(policy.partners);
+  // A custodian may be new to the festival and introduced only by a sealed
+  // handover confirmation.  Accept such receipts so that both halves of a
+  // transfer can be read; all of their authority is still checked later.
+  const introduced=new Set<string>();
+  for (const file of files) for (const delivery of file.deliveries) {
+    if (!delivery.valid||!delivery.header||delivery.header.received>cutoff) continue;
+    for (const entry of delivery.entries) {
+      const cells=entry.cells;
+      if (cells.length!==9&&cells.length!==10) continue;
+      if (!["HANDOVER","TRANSFER","SUCCESSION","CONFIRM"].includes(cells[0])) continue;
+      const candidate=cells.length===10?cells[7]:cells[6];
+      if (/^[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(candidate)) introduced.add(candidate);
+    }
+  }
+  const known=new Set([...policy.partners,...introduced]);
   const all:Reported[]=[];
   const grouped=new Map<string,{note:Reported;delivery:Delivery}[]>();
   const sorted=files.slice().sort((a,b)=>order(a.label,b.label));
@@ -49,43 +64,90 @@ function receive(policy:Policy,files:Source[],cutoff:number) {
 export interface Disposition {
   ref:string|null;
   received:number;
+  version?:number;
   origin:Origin;
   prior?:Origin;
   outcome:string;
   detail?:string;
 }
 
-function qualified(policy:Policy,deliveries:Delivery[]) {
+interface Incoming {
+  film:string;
+  edition:string|null;
+  district:string;
+  partner:string;
+}
+
+function incomingOf(successions:readonly Succession[]):Incoming[] {
+  return successions.filter(row=>row.status==="confirmed").map(row=>({
+    film:row.film,edition:row.edition,district:row.district,partner:row.to,
+  }));
+}
+
+function actsFor(incoming:readonly Incoming[],policy:Policy,film:string,edition:string,
+  district:string,partner:string) {
+  const material=policy.films.find(row=>row.id===film);
+  if (material?.holders.includes(partner)) return true;
+  // A grant filed by the incoming side is usable only once its confirmation
+  // is paired; the timing of the grant itself does not matter.
+  return incoming.some(row=>row.partner===partner&&row.film===film&&row.district===district&&
+    (row.edition===null||row.edition===edition));
+}
+
+/** Shape and catalogue checks that do not depend on any other filing. */
+function parse(policy:Policy,deliveries:Delivery[]) {
   const decisions:Disposition[]=[];
   const rows:Filing[]=[];
   const areas=new Set(policy.rooms.map(room=>room.district));
-  for (const delivery of deliveries) for (const row of delivery.entries) {
+  for (const delivery of deliveries) for (const entry of delivery.entries) {
     const minute=delivery.header!.received;
     let value:Filing|null=null;
     try {
-      value=filing(row,minute);
-      if (value.kind!=="cancel") {
-        const material=findEdition(policy,value.film,value.edition);
-        if (!material || !material.film.holders.includes(value.origin.partner)) {
-          throw new Error("partner cannot file for this edition");
+      value=filing(entry,minute);
+      if (value.kind==="handover") {
+        const notice=value;
+        const subject=policy.films.find(row=>row.id===notice.film);
+        if (!subject) throw new Error("handover names an unregistered film");
+        if (notice.edition!==null&&!subject.editions.some(row=>row.id===notice.edition)) {
+          throw new Error("handover names an unregistered edition");
         }
+        if (!subject.holders.includes(notice.from)) throw new Error("outgoing custodian does not hold this film");
+        if (notice.from===notice.to) throw new Error("handover names the same custodian on both sides");
+        if (!areas.has(notice.district)) throw new Error("district is unregistered");
+      } else if (value.kind!=="cancel") {
+        const material=findEdition(policy,value.film,value.edition);
+        if (!material) throw new Error("partner cannot file for this edition");
         if (!areas.has(value.district)) throw new Error("district is unregistered");
         if (value.kind==="grant"&&!material.edition.tracks.includes(value.track)) throw new Error("edition has no such track");
       }
       rows.push(value);
     } catch(e) {
       if (!(e instanceof Error)) throw e;
-      decisions.push({ref:value?reference(value):null,received:minute,origin:row.origin,outcome:"refused",detail:e.message});
+      decisions.push({ref:value?reference(value):null,received:minute,origin:entry.origin,outcome:"refused",detail:e.message});
     }
   }
-  rows.sort((a,b)=>a.received-b.received||a.version-b.version||order(reference(a),reference(b))||
-    order(a.origin.file,b.origin.file)||a.origin.start-b.origin.start);
   return {rows,decisions};
+}
+
+function validateAuthority(policy:Policy,incoming:readonly Incoming[],rows:Filing[]) {
+  const decisions:Disposition[]=[];
+  const accepted:Filing[]=[];
+  for (const value of rows) {
+    if (value.kind==="cancel"||value.kind==="handover") { accepted.push(value); continue; }
+    if (!actsFor(incoming,policy,value.film,value.edition,value.district,value.origin.partner)) {
+      decisions.push({ref:reference(value),received:value.received,origin:value.origin,outcome:"refused",
+        detail:"partner cannot file for this edition"});
+      continue;
+    }
+    accepted.push(value);
+  }
+  return {rows:accepted,decisions};
 }
 
 interface Position {
   last:Filing;
-  live:Grant|Hold|null;
+  subject:Grant|Hold|HandoverFiling|null;
+  live:Grant|Hold|HandoverFiling|null;
   originalScope:string;
 }
 
@@ -97,41 +159,87 @@ function contests(entries:Filing[]) {
   const result=new Map<string,Set<string>>();
   for (const row of entries) {
     const key=attempt(row);
-    const values=result.get(key)??new Set();
+    const values=result.get(key)??new Set<string>();
     values.add(row.origin.sha);
     result.set(key,values);
   }
   return result;
 }
 
-export function replay(policy:Policy,files:Source[],cutoff:number) {
-  const received=receive(policy,files,cutoff);
-  const {rows,decisions}=qualified(policy,received.valid);
-  const races=contests(rows);
-  const state=new Map<string,Position>();
+function filingScope(row:Filing) {
+  if (row.kind==="cancel") return "";
+  if (row.kind==="handover") return [row.film,row.edition??"*",row.district,row.from,row.to].join("/");
+  return scope(row);
+}
+
+function orderRows(rows:Filing[]) {
+  rows.sort((a,b)=>a.received-b.received||a.version-b.version||order(reference(a),reference(b))||
+    order(a.origin.file,b.origin.file)||a.origin.start-b.origin.start);
+}
+
+function apply(rows:Filing[],races:Map<string,Set<string>>,prior?:Map<string,Position>) {
+  const state=new Map(prior ?? []);
+  const decisions:Disposition[]=[];
   for (const row of rows) {
     const ref=reference(row);
     const before=state.get(ref);
-    const detail={ref,received:row.received,origin:row.origin,...(before?{prior:before.last.origin}:{})};
+    const detail={ref,received:row.received,version:row.version,origin:row.origin,
+      ...(before?{prior:before.last.origin}:{})};
     let outcome:string;
     if (races.get(attempt(row))!.size>1) outcome="conflict";
     else if (before && row.version<=before.last.version) {
       outcome=row.version===before.last.version&&row.origin.sha===before.last.origin.sha?"duplicate":"stale";
     } else if (row.version!==(before?.last.version??0)+1) outcome="gap";
     else if (row.kind==="cancel" && !before?.live) outcome="missing_target";
-    else if (row.kind!=="cancel" && before && before.originalScope!==scope(row)) outcome="changed_scope";
+    else if (row.kind!=="cancel" && before && before.originalScope!==filingScope(row)) outcome="changed_scope";
     else {
       outcome=row.kind==="cancel"?"cancelled":before?"revised":"applied";
-      state.set(ref,{last:row,live:row.kind==="cancel"?null:row,
-        originalScope:before?.originalScope??scope(row as Grant|Hold)});
+      state.set(ref,{last:row,subject:row.kind==="cancel"?(before?.subject??null):row,
+        live:row.kind==="cancel"?null:row,
+        originalScope:before?.originalScope??filingScope(row)});
     }
     decisions.push({...detail,outcome});
   }
+  return {state,decisions};
+}
+
+function positionsOf(state:Map<string,Position>) {
+  return [...state.values()].flatMap(row=>row.live?[row.live]:[]);
+}
+
+export function replay(policy:Policy,files:Source[],cutoff:number) {
+  const received=receive(policy,files,cutoff);
+  const {rows,decisions}=parse(policy,received.valid);
+
+  // Confirmations (and their withdrawals) are paired before any grant is
+  // judged against them, so an unconfirmed or contested handover can never
+  // authorise an incoming party.
+  const isHandover = (row:Filing) => row.kind==="handover" ||
+    (row.kind==="cancel"&&row.target==="handover");
+  const handoverRows=rows.filter(isHandover);
+  orderRows(handoverRows);
+  const handoverPass=apply(handoverRows,contests(handoverRows));
+  const handoverState=handoverPass.state;
+  const successionSides=[...handoverState.values()]
+    .filter(position=>position.subject?.kind==="handover")
+    .map(position=>({latest:position.subject as HandoverFiling,live:!!position.live}));
+  const successions=reviewSuccessions(successionSides);
+  const incoming=incomingOf(successions);
+
+  const remaining=rows.filter(row=>!isHandover(row));
+  const authorised=validateAuthority(policy,incoming,remaining);
+  orderRows(authorised.rows);
+  const mainPass=apply(authorised.rows,contests(authorised.rows),handoverState);
+
+  decisions.push(...handoverPass.decisions,...authorised.decisions,...mainPass.decisions);
   decisions.sort((a,b)=>a.received-b.received||order(a.origin.file,b.origin.file)||a.origin.start-b.origin.start);
-  const current=[...state.values()].flatMap(row=>row.live?[row.live]:[]);
-  return {sources:received.all,loose:received.loose,decisions,
+
+  const state=mainPass.state;
+  const current=positionsOf(state);
+  return {sources:received.all,loose:received.loose,decisions,successions,
     grants:current.filter((row):row is Grant=>row.kind==="grant"),
-    holds:current.filter((row):row is Hold=>row.kind==="hold")};
+    holds:current.filter((row):row is Hold=>row.kind==="hold"),
+    handovers:current.filter((row):row is HandoverFiling=>row.kind==="handover")};
 }
 
 export type Registry=ReturnType<typeof replay>;

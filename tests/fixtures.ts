@@ -38,6 +38,16 @@ export function hold(key: string, version = 1, opts: { begin?: number; end?: num
 export const cancel = (key: string, version: number, target = "grant") =>
   ["CANCEL", key, String(version), target, "Written cancellation"];
 
+export function handover(key: string, version = 1, opts: {
+  film?: string; edition?: string; district?: string; from?: string; to?: string;
+  effective?: number; note?: string;
+} = {}) {
+  const edition = opts.edition ?? "Full";
+  return ["HANDOVER", key, String(version), opts.film ?? "Reeds", edition, opts.district ?? "River",
+    opts.from ?? "NorthStudio", opts.to ?? "IncomingUnit", String(opts.effective ?? 180),
+    opts.note ?? "Confirmed custodian change"];
+}
+
 export const delivery = (partner: string, id: string, received: number, rows: string[][], ending = "\r\n") =>
   pack({ partner, id, received }, rows, ending);
 

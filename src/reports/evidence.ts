@@ -28,6 +28,10 @@ function decisionOrigins(decision: Decision) {
     const cited = [
       ...(attempt.holds ?? []).map(row => row.origin),
       ...(attempt.holders ?? []).flatMap(row => row.candidates.map(item => item.origin)),
+      ...(attempt.periods ?? []).flatMap(period => period.holders
+        .flatMap(row => row.candidates.map(item => item.origin))),
+      ...(attempt.handover?.confirmations ?? []).map(row => row.origin),
+      ...(attempt.handoverProblems ?? []).flatMap(row => row.confirmations.map(item => item.origin)),
     ];
     for (const value of cited) {
       const origin = originIdentity(value);
